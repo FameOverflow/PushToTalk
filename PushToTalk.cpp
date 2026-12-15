@@ -1,15 +1,22 @@
-﻿// PushToTalk.cpp : 定义应用程序的入口点。
+// PushToTalk.cpp : 定义应用程序的入口点。
 //
 
 #include "framework.h"
 #include "PushToTalk.h"
+#include "KeyBinding.h"
+#include "BindingStorage.h"
+#include "AudioManager.h"
 #include "Windows.h"
-#include "MMDeviceAPI.h"
-#include "endpointvolume.h"
 #include "shellapi.h"
+#include "commctrl.h"
+#include "dwmapi.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <winuser.h>
+#include <windowsx.h>
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 using namespace std;
 #define MAX_LOADSTRING 100
 
@@ -38,7 +45,23 @@ HINSTANCE hInst;                                  // 当前实例
 WCHAR szTitle[MAX_LOADSTRING];                    // 标题栏文本
 WCHAR szWindowClass[MAX_LOADSTRING];              // 主窗口类名
 WCHAR monitorWindowClass[MAX_LOADSTRING];         // 监控窗口类名
-WCHAR key[100] = L"XBUTTON1";                     // 绑定的按键
+KeyBinding g_binding = MakeMouseBinding(MouseButton::X1);         // 当前生效的绑定，默认鼠标侧键 XBUTTON1
+KeyBinding g_pendingBinding = MakeMouseBinding(MouseButton::X1);  // 改绑过程中暂存、等待确认的绑定
+bool g_isCapturing = false;                       // 是否正在改绑（期间不响应发言键）
+bool g_holdActive = false;                        // 按住模式下发言键当前是否处于按下状态
+bool g_keyDown[kVkCount] = {};                    // 当前按下的键，用于修饰键判断和过滤自动重复
+bool g_isMuted = false;                           // 麦克风静音状态
+bool g_toggleMode = false;                        // 发言模式：false=按住发言，true=按一下切换静音
+bool is_Monitor_Showed = false;                   // 监控窗口是否显示
+bool g_initialMuteState = false;                  // 程序启动前的麦克风静音状态
+bool g_hasInitialMuteState = false;               // 是否成功读取到启动前状态
+std::wstring g_bindingText;                       // 主窗口卡片显示的当前绑定文本
+HFONT g_fontTitle = nullptr;                      // 标题字体
+HFONT g_fontSubtitle = nullptr;                   // 副标题字体
+HFONT g_fontBody = nullptr;                       // 正文字体
+HFONT g_fontSmall = nullptr;                      // 小号说明字体
+HFONT g_fontBinding = nullptr;                    // 绑定文本字体
+HFONT g_fontButton = nullptr;                     // 按钮字体
 HWND hWnd;                                        // 主窗口
 HWND hwndEdit;                                    // 更改绑定的按键编辑框
 HWND hwndChangeButton;                            // 更改绑定的按键按钮
@@ -47,9 +70,9 @@ HWND hwndSwiftButton;                             // 切换按钮
 HWND hwndMonitorButton;                           // 监控按钮
 HWND MonitorWindow;                               // 监控窗口
 HWND micMonitor;                                  // 麦克风监控
-HHOOK hHook;                                      // 主钩子，监测按键
-HHOOK hKeyboardEditHook;                          // 编辑框钩子
-HHOOK hMouseEdithook;                             // 编辑框鼠标钩子
+HHOOK hHook;                                      // 主钩子，监测发言键
+HHOOK hKeyboardCaptureHook;                       // 改绑时捕获键盘按键的钩子
+HHOOK hMouseCaptureHook;                          // 改绑时捕获鼠标侧键的钩子
 #define ID_BUTTON_CHANGEKEY 130                   // 更改绑定的按键按钮的标识符
 #define ID_EDIT_KEY 131                           // 更改绑定的按键编辑框的标识符
 #define ID_BUTTON_CONFIRM 133                     // 确认更改按钮的标识符
@@ -59,13 +82,10 @@ HHOOK hMouseEdithook;                             // 编辑框鼠标钩子
 #define ID_MIC_MONITOR 140                        // 麦克风监控的标识符
 int screenWidth = GetSystemMetrics(SM_CXSCREEN);  // 屏幕宽度
 int screenHeight = GetSystemMetrics(SM_CYSCREEN); // 屏幕高度
-int windowWidth = 380;                            // 窗口的宽度
-int windowHeight = 150;                           // 窗口的高度
+int windowWidth = 440;                            // 窗口的宽度
+int windowHeight = 300;                           // 窗口的高度
 int windowX = (screenWidth - windowWidth) / 2;    // 窗口的x坐标
 int windowY = (screenHeight - windowHeight) / 2;  // 窗口的y坐标
-bool g_isMuted = false;                           // 麦克风静音状态
-bool Mode = false;                                // 模式默认为false,即按下按键时取消静音
-bool is_Monitor_Showed = false;                   // 监控窗口是否显示
 
 // 此代码模块中包含的函数的前向声明:
 ATOM MyRegisterClass(HINSTANCE hInstance);      // 注册主窗口类
@@ -73,287 +93,443 @@ ATOM MyRegisterMonitorClass(HINSTANCE h);       // 注册监控窗口类
 BOOL InitInstance(HINSTANCE, int);              // 创建主窗口
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);       // 主窗口的消息处理程序
 LRESULT CALLBACK MouseProc(int, WPARAM, LPARAM);            // 鼠标钩子处理程序
-LRESULT CALLBACK MouseEditProc(int, WPARAM, LPARAM);        // 鼠标编辑框钩子处理程序
-LRESULT CALLBACK MouseSwiftProc(int, WPARAM, LPARAM);       // 鼠标钩子处理程序
+LRESULT CALLBACK MouseSwiftProc(int, WPARAM, LPARAM);       // 鼠标切换模式钩子处理程序
+LRESULT CALLBACK MouseCaptureProc(int, WPARAM, LPARAM);     // 鼠标改绑钩子处理程序
 
 LRESULT CALLBACK KeyboardProc(int, WPARAM, LPARAM);         // 键盘钩子处理程序
-LRESULT CALLBACK KeyboardEditProc(int, WPARAM, LPARAM);         // 键盘编辑框钩子处理程序
-LRESULT CALLBACK KeyboardSwiftProc(int, WPARAM, LPARAM);    // 键盘钩子处理程序
+LRESULT CALLBACK KeyboardSwiftProc(int, WPARAM, LPARAM);    // 键盘切换模式钩子处理程序
+LRESULT CALLBACK KeyboardCaptureProc(int, WPARAM, LPARAM);  // 键盘改绑钩子处理程序
 
-LRESULT CALLBACK EditProc(HWND, UINT, WPARAM, LPARAM);          // 编辑框消息处理程序
 LRESULT CALLBACK MonitorProc(HWND, UINT, WPARAM, LPARAM);       // 监控窗口消息处理程序
 void SetMicrophoneMute(bool mute);                 // 设置麦克风静音状态
-void PrintKey(WPARAM wParam);                // 输出按键
-void GetMicrophoneMute();                       // 获取麦克风静音状态
+void ToggleMicrophoneMute();                       // 切换麦克风静音状态
+static void UpdateBindingDisplay(const KeyBinding& binding); // 在编辑框中显示绑定
+static void UpdateModeButtonText();                // 更新模式按钮文字
+static void CreateAppFonts();                      // 创建界面字体
+static void DestroyAppFonts();                     // 释放界面字体
+static void ApplyFont(HWND control, HFONT font);   // 给控件设置字体
+static void UninstallMainHook();                  // 卸载发言键钩子
+static void InstallMainHook(bool toggleMode);     // 按当前绑定安装发言键钩子
+static void BeginRebind();                        // 进入改绑状态
+static void ConfirmRebind();                      // 确认改绑结果
 
 
-void GetMicrophoneMute()
-{
-    HRESULT hr = CoInitialize(NULL);
-    if (FAILED(hr))
-    {
-        // 处理初始化失败的情况
-        return;
-    }
-
-    IMMDeviceEnumerator* pEnumerator = NULL;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&pEnumerator);
-    if (FAILED(hr))
-    {
-        // 处理创建设备枚举器失败的情况
-        OutputDebugPrintf("CoCreateInstance failed\n");
-        CoUninitialize();
-        return;
-    }
-
-    IMMDevice* pDevice = NULL;
-    hr = pEnumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &pDevice);
-    if (FAILED(hr))
-    {
-        // 处理获取默认音频设备失败的情况
-        OutputDebugPrintf("GetDefaultAudioEndpoint failed\n");
-        pEnumerator->Release();
-        CoUninitialize();
-        return;
-    }
-
-    IAudioEndpointVolume* pEndpointVolume = NULL;
-    hr = pDevice->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, NULL, (void**)&pEndpointVolume);
-    if (FAILED(hr))
-    {
-        // 处理获取音频端点音量控制失败的情况
-        OutputDebugPrintf("Activate failed\n");
-        pDevice->Release();
-        pEnumerator->Release();
-        CoUninitialize();
-        return;
-    }
-
-    BOOL mute;
-    hr = pEndpointVolume->GetMute(&mute);
-    if (FAILED(hr))
-    {
-        // 处理获取静音状态失败的情况
-        OutputDebugPrintf("GetMute failed\n");
-    }
-    else
-    {
-        // 如果获取静音状态成功，更新全局变量
-        g_isMuted = mute != 0;
-    }
-
-    // 释放资源
-    pEndpointVolume->Release();
-    pDevice->Release();
-    pEnumerator->Release();
-    CoUninitialize();
-}
 void SetMicrophoneMute(bool mute)
 {
-    HRESULT hr = CoInitialize(NULL);
-    if (FAILED(hr))
+    if (AudioManager::Instance().SetMute(mute))
     {
-        // 处理初始化失败的情况
-        return;
-    }
-
-    IMMDeviceEnumerator* pEnumerator = NULL;
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&pEnumerator);
-    if (FAILED(hr))
-    {
-        // 处理创建设备枚举器失败的情况
-        OutputDebugPrintf("CoCreateInstance failed\n");
-        CoUninitialize();
-        return;
-    }
-
-    IMMDevice* pDevice = NULL;
-    hr = pEnumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &pDevice);
-    if (FAILED(hr))
-    {
-        // 处理获取默认音频设备失败的情况
-        OutputDebugPrintf("GetDefaultAudioEndpoint failed\n");
-        pEnumerator->Release();
-        CoUninitialize();
-        return;
-    }
-
-    IAudioEndpointVolume* pEndpointVolume = NULL;
-    hr = pDevice->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, NULL, (void**)&pEndpointVolume);
-    if (FAILED(hr))
-    {
-        // 处理获取音频端点音量控制失败的情况
-        OutputDebugPrintf("Activate failed\n");
-        pDevice->Release();
-        pEnumerator->Release();
-        CoUninitialize();
-        return;
-    }
-
-    hr = pEndpointVolume->SetMute(mute, NULL);
-    if (FAILED(hr))
-    {
-        // 处理设置静音状态失败的情况
-        OutputDebugPrintf("SetMute failed\n");
+        g_isMuted = mute;
     }
     else
     {
-        // 如果设置静音状态成功，更新全局变量
-        g_isMuted = mute;
+        OutputDebugPrintf("SetMute failed\n");
+    }
+}
+
+void ToggleMicrophoneMute()
+{
+    bool muted = false;
+    if (AudioManager::Instance().GetMuted(muted))
+    {
+        g_isMuted = muted;
+        SetMicrophoneMute(!muted);
+    }
+    else
+    {
+        SetMicrophoneMute(!g_isMuted);
+    }
+}
+
+static void UpdateModeButtonText()
+{
+    SetWindowTextW(hwndSwiftButton, g_toggleMode ? L"模式: 切换" : L"模式: 按住");
+}
+
+static HFONT CreateUiFont(int pixelHeight, int weight)
+{
+    return CreateFontW(-pixelHeight, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+static void CreateAppFonts()
+{
+    HDC screen = GetDC(nullptr);
+    const int dpi = screen != nullptr ? GetDeviceCaps(screen, LOGPIXELSY) : 96;
+    if (screen != nullptr)
+    {
+        ReleaseDC(nullptr, screen);
     }
 
-    // 释放资源
-    pEndpointVolume->Release();
-    pDevice->Release();
-    pEnumerator->Release();
-    CoUninitialize();
+    g_fontTitle = CreateUiFont(MulDiv(22, dpi, 72), FW_SEMIBOLD);
+    g_fontSubtitle = CreateUiFont(MulDiv(10, dpi, 72), FW_NORMAL);
+    g_fontBody = CreateUiFont(MulDiv(10, dpi, 72), FW_NORMAL);
+    g_fontSmall = CreateUiFont(MulDiv(9, dpi, 72), FW_NORMAL);
+    g_fontBinding = CreateUiFont(MulDiv(17, dpi, 72), FW_SEMIBOLD);
+    g_fontButton = CreateUiFont(MulDiv(10, dpi, 72), FW_SEMIBOLD);
+}
+
+static void DestroyAppFonts()
+{
+    HFONT* fonts[] = { &g_fontTitle, &g_fontSubtitle, &g_fontBody, &g_fontSmall, &g_fontBinding, &g_fontButton };
+    for (HFONT* font : fonts)
+    {
+        if (*font != nullptr)
+        {
+            DeleteObject(*font);
+            *font = nullptr;
+        }
+    }
+}
+
+static void ApplyFont(HWND control, HFONT font)
+{
+    if (control != nullptr && font != nullptr)
+    {
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+}
+
+static void SetRoundedWindowCorners(HWND window)
+{
+    const DWM_WINDOW_CORNER_PREFERENCE preference = DWMWCP_ROUND;
+    DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
+}
+
+static void UpdateBindingDisplay(const KeyBinding& binding)
+{
+    const std::wstring text = DescribeBinding(binding);
+    g_bindingText = text;
+    SetWindowTextW(hwndEdit, text.c_str());
+    if (hWnd != nullptr)
+    {
+        InvalidateRect(hWnd, nullptr, FALSE);
+    }
+}
+
+static void UninstallMainHook()
+{
+    if (hHook != NULL)
+    {
+        UnhookWindowsHookEx(hHook);
+        hHook = NULL;
+    }
+}
+
+static void InstallMainHook(bool toggleMode)
+{
+    UninstallMainHook();
+    if (g_binding.device == BindingDevice::Mouse)
+    {
+        hHook = SetWindowsHookExW(WH_MOUSE_LL, toggleMode ? MouseSwiftProc : MouseProc, hInst, 0);
+    }
+    else
+    {
+        hHook = SetWindowsHookExW(WH_KEYBOARD_LL, toggleMode ? KeyboardSwiftProc : KeyboardProc, hInst, 0);
+    }
+    if (hHook == NULL)
+    {
+        OutputDebugPrintf("SetWindowsHookEx failed: %lu\n", GetLastError());
+    }
+}
+
+// 用系统当前的按键状态刷新修饰键记录。
+// 当主钩子是鼠标钩子时键盘钩子并未安装，按键状态不会被持续跟踪，
+// 进入改绑前需要重新查询一次，避免已经按住的 Ctrl / Alt / Shift / Win 丢失。
+static void RefreshModifierState()
+{
+    g_keyDown[VK_CONTROL] = false;
+    g_keyDown[VK_MENU] = false;
+    g_keyDown[VK_SHIFT] = false;
+
+    const UINT modifierKeys[] = {
+        VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
+        VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+    };
+    for (UINT vk : modifierKeys)
+    {
+        g_keyDown[vk] = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+    }
+}
+
+static void BeginRebind()
+{
+    if (g_isCapturing)
+    {
+        return;
+    }
+
+    // 进入改绑时结束正在进行的按住发言，避免麦克风停留在非静音状态
+    if (g_holdActive)
+    {
+        SetMicrophoneMute(true);
+        g_holdActive = false;
+    }
+
+    g_pendingBinding = g_binding;
+    g_isCapturing = true;
+    UpdateBindingDisplay(g_pendingBinding);
+    ShowWindow(hwndEdit, SW_SHOW);
+    ShowWindow(hwndConfirmButton, SW_SHOW);
+
+    UninstallMainHook();
+    RefreshModifierState();
+    hKeyboardCaptureHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardCaptureProc, hInst, 0);
+    hMouseCaptureHook = SetWindowsHookExW(WH_MOUSE_LL, MouseCaptureProc, hInst, 0);
+    if (hKeyboardCaptureHook == NULL || hMouseCaptureHook == NULL)
+    {
+        if (hKeyboardCaptureHook != NULL)
+        {
+            UnhookWindowsHookEx(hKeyboardCaptureHook);
+            hKeyboardCaptureHook = NULL;
+        }
+        if (hMouseCaptureHook != NULL)
+        {
+            UnhookWindowsHookEx(hMouseCaptureHook);
+            hMouseCaptureHook = NULL;
+        }
+        g_isCapturing = false;
+        ShowWindow(hwndEdit, SW_HIDE);
+        ShowWindow(hwndConfirmButton, SW_HIDE);
+        UpdateBindingDisplay(g_binding);
+        InstallMainHook(g_toggleMode);
+        MessageBoxW(hWnd, L"无法安装按键捕获钩子，改绑失败。", L"PushToTalk", MB_OK | MB_ICONERROR);
+    }
+}
+
+static void ConfirmRebind()
+{
+    if (!g_isCapturing)
+    {
+        return;
+    }
+
+    if (hKeyboardCaptureHook != NULL)
+    {
+        UnhookWindowsHookEx(hKeyboardCaptureHook);
+        hKeyboardCaptureHook = NULL;
+    }
+    if (hMouseCaptureHook != NULL)
+    {
+        UnhookWindowsHookEx(hMouseCaptureHook);
+        hMouseCaptureHook = NULL;
+    }
+
+    g_isCapturing = false;
+    g_binding = g_pendingBinding;
+    g_holdActive = false;
+
+    ShowWindow(hwndEdit, SW_HIDE);
+    ShowWindow(hwndConfirmButton, SW_HIDE);
+
+    InstallMainHook(g_toggleMode);
+
+    UpdateBindingDisplay(g_binding);
+
+    const bool saved = SaveBinding(GetBindingConfigPath(), g_binding);
+    if (!saved)
+    {
+        MessageBoxW(hWnd,
+            L"绑定已生效，但保存设置失败，下次启动时会恢复为默认按键。",
+            L"PushToTalk", MB_OK | MB_ICONWARNING);
+    }
 }
 
 LRESULT CALLBACK MouseProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0)
+    if (nCode == HC_ACTION && g_binding.device == BindingDevice::Mouse)
     {
-        switch (wParam)
+        const MSLLHOOKSTRUCT* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (MouseButtonFromMessage(wParam, mouse->mouseData) == g_binding.mouseButton)
         {
-        case WM_XBUTTONDOWN:
-            SetMicrophoneMute(false);
-            break;
-        case WM_XBUTTONUP:
-            SetMicrophoneMute(true);
-            break;
+            if (IsMouseButtonDownMessage(wParam))
+            {
+                if (!g_holdActive)
+                {
+                    SetMicrophoneMute(false);
+                    g_holdActive = true;
+                }
+            }
+            else if (IsMouseButtonUpMessage(wParam))
+            {
+                if (g_holdActive)
+                {
+                    SetMicrophoneMute(true);
+                    g_holdActive = false;
+                }
+            }
         }
     }
     return CallNextHookEx(hHook, nCode, wParam, lParam);
 } // 初始模式按住按键发言
 LRESULT CALLBACK MouseSwiftProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0)
+    if (nCode == HC_ACTION && g_binding.device == BindingDevice::Mouse
+        && IsMouseButtonDownMessage(wParam))
     {
-        switch (wParam)
+        const MSLLHOOKSTRUCT* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (MouseButtonFromMessage(wParam, mouse->mouseData) == g_binding.mouseButton)
         {
-        case WM_XBUTTONDOWN:
-            // 按下鼠标侧键时，切换静音状态
-            SetMicrophoneMute(!g_isMuted);
-            break;
+            ToggleMicrophoneMute();
         }
     }
     return CallNextHookEx(hHook, nCode, wParam, lParam);
 } // 切换模式为按下按键切换是否静音
-LRESULT CALLBACK MouseEditProc(int nCode, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK MouseCaptureProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0)
+    if (nCode == HC_ACTION && g_isCapturing)
     {
-        switch (wParam)
+        const MSLLHOOKSTRUCT* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        const MouseButton button = MouseButtonFromMessage(wParam, mouse->mouseData);
+        if (button != MouseButton::None
+            && (IsMouseButtonDownMessage(wParam) || IsMouseButtonUpMessage(wParam)))
         {
-        case WM_XBUTTONDOWN:
-            // OutputDebugPrintf("mouseData: %d\n", ((MOUSEHOOKSTRUCTEX*)lParam)->mouseData);
-            // OutputDebugPrintf("KEYSTATE_WPARAM: %d\n", GET_KEYSTATE_WPARAM(wParam));
-            // OutputDebugPrintf("XBUTTON_WPARAM: %d\n", GET_XBUTTON_WPARAM(wParam));
-            //     if (GET_XBUTTON_WPARAM(wParam) == XBUTTON1)
-            //     {
-            //         OutputDebugPrintf("XBUTTON1 was pressed\n");
-            //         SetWindowText(hwndEdit, L"XBUTTON1");
-            //     }
-            //     else if (GET_XBUTTON_WPARAM(wParam) == XBUTTON2)
-            //     {
-            //         OutputDebugPrintf("XBUTTON2 was pressed\n");
-            //         SetWindowText(hwndEdit, L"XBUTTON2");
-            //     }
-            //     暂未找到区分鼠标侧键的方法,目前统一设置为XBUTTON1
-            SetWindowText(hwndEdit, L"XBUTTON1");
-            break;
+            if (IsMouseButtonDownMessage(wParam))
+            {
+                g_pendingBinding = MakeMouseBinding(button);
+                UpdateBindingDisplay(g_pendingBinding);
+            }
+            // 改绑期间吞掉被捕获的鼠标按键，避免触发浏览器后退、中键粘贴等原有功能
+            return 1;
         }
     }
-    return CallNextHookEx(hHook, nCode, wParam, lParam);
-} // 用于编辑框改绑
+    return CallNextHookEx(hMouseCaptureHook, nCode, wParam, lParam);
+} // 改绑：捕获鼠标侧键与中键
+
+static bool IsKeyDownMessage(WPARAM wParam)
+{
+    return wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+}
+
+static bool IsKeyUpMessage(WPARAM wParam)
+{
+    return wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
+}
 
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0)
+    if (nCode == HC_ACTION)
     {
-        switch (wParam)
-        {
-        case WM_KEYDOWN:
-            // 检查是否是用户输入的按键被按下
-            OutputDebugPrintf("key: %s\n", key);
-            OutputDebugPrintf("key: %d\n", ((KBDLLHOOKSTRUCT*)lParam)->vkCode);
-            if (((KBDLLHOOKSTRUCT*)lParam)->vkCode == static_cast<DWORD>(VkKeyScan(*key)))
-            {
-                // 取消静音
-                SetMicrophoneMute(false);
-            }
+        const KBDLLHOOKSTRUCT* keyboard = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const UINT vk = keyboard->vkCode;
+        const bool isDown = IsKeyDownMessage(wParam);
+        const bool isUp = IsKeyUpMessage(wParam);
 
-            break;
-        case WM_KEYUP:
-            // 检查是否是用户输入的按键被释放
-            if (((KBDLLHOOKSTRUCT*)lParam)->vkCode == static_cast<DWORD>(VkKeyScan(*key)))
+        bool wasDown = false;
+        if (vk < kVkCount)
+        {
+            wasDown = g_keyDown[vk];
+            if (isDown)
             {
-                // 静音
-                SetMicrophoneMute(true);
+                g_keyDown[vk] = true;
             }
-            break;
+            else if (isUp)
+            {
+                g_keyDown[vk] = false;
+            }
+        }
+
+        if (g_binding.device == BindingDevice::Keyboard)
+        {
+            // 只有主键从松开变为按下且修饰键完全匹配时才触发言；
+            // wasDown 过滤按住不放时的自动重复
+            if (isDown && !wasDown
+                && KeyboardBindingMatches(g_binding, vk, ModifiersFromKeyState(g_keyDown)))
+            {
+                if (!g_holdActive)
+                {
+                    SetMicrophoneMute(false);
+                    g_holdActive = true;
+                }
+            }
+            else if (isUp && vk == g_binding.vk && g_holdActive)
+            {
+                // 松开主键就恢复静音，即使修饰键已经先松开
+                SetMicrophoneMute(true);
+                g_holdActive = false;
+            }
         }
     }
-
     return CallNextHookEx(hHook, nCode, wParam, lParam);
-} // 初始模式按住按键发言
+} // 按住键盘按键发言
 LRESULT CALLBACK KeyboardSwiftProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0)
+    if (nCode == HC_ACTION)
     {
-        switch (wParam)
+        const KBDLLHOOKSTRUCT* keyboard = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const UINT vk = keyboard->vkCode;
+        const bool isDown = IsKeyDownMessage(wParam);
+        const bool isUp = IsKeyUpMessage(wParam);
+
+        bool wasDown = false;
+        if (vk < kVkCount)
         {
-        case WM_KEYDOWN:
-            // 检查是否是用户输入的按键被按下
-            if (((KBDLLHOOKSTRUCT*)lParam)->vkCode == static_cast<DWORD>(VkKeyScan(*key)))
+            wasDown = g_keyDown[vk];
+            if (isDown)
             {
-                // 切换静音状态
-                SetMicrophoneMute(!g_isMuted);
+                g_keyDown[vk] = true;
             }
-            break;
+            else if (isUp)
+            {
+                g_keyDown[vk] = false;
+            }
+        }
+
+        if (g_binding.device == BindingDevice::Keyboard && isDown && !wasDown
+            && KeyboardBindingMatches(g_binding, vk, ModifiersFromKeyState(g_keyDown)))
+        {
+            ToggleMicrophoneMute();
         }
     }
     return CallNextHookEx(hHook, nCode, wParam, lParam);
 } // 切换模式为按下按键切换是否静音
-void PrintKey(WPARAM wParam)
+LRESULT CALLBACK KeyboardCaptureProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    wchar_t keyText[2];
-    keyText[0] = L'\0';
-    // 根据按下的键生成字符
-    if (MapVirtualKey(wParam, MAPVK_VK_TO_CHAR) != 0)
+    if (nCode == HC_ACTION)
     {
-        keyText[0] = (wchar_t)MapVirtualKey(wParam, MAPVK_VK_TO_CHAR);
-        keyText[1] = L'\0';
-    }
-    // 将字符显示在编辑框中
-    SetWindowText(hwndEdit, keyText);
-}
-LRESULT CALLBACK KeyboardEditProc(int nCode, WPARAM wParam, LPARAM lParam)
-{
-    if (nCode >= 0)
-    {
-        switch (wParam)
+        const KBDLLHOOKSTRUCT* keyboard = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const UINT vk = keyboard->vkCode;
+        const bool isDown = IsKeyDownMessage(wParam);
+        const bool isUp = IsKeyUpMessage(wParam);
+
+        bool wasDown = false;
+        if (vk < kVkCount)
         {
-        case WM_KEYDOWN:
-            PrintKey(wParam);
-            break;
+            wasDown = g_keyDown[vk];
+            if (isDown)
+            {
+                g_keyDown[vk] = true;
+            }
+            else if (isUp)
+            {
+                g_keyDown[vk] = false;
+            }
+        }
+
+        if (g_isCapturing && isDown && !wasDown)
+        {
+            if (!IsModifierKey(vk))
+            {
+                // 普通主键：与当前按住的修饰键一起组成绑定
+                g_pendingBinding = MakeKeyboardBinding(vk, ModifiersFromKeyState(g_keyDown));
+                UpdateBindingDisplay(g_pendingBinding);
+            }
+            else if (ModifiersFromKeyState(g_keyDown) == ModifierFlagFromVk(vk))
+            {
+                // 单独的修饰键：仅在没有其他修饰键时作为发言键，例如 Left Ctrl
+                g_pendingBinding = MakeKeyboardBinding(vk, 0);
+                UpdateBindingDisplay(g_pendingBinding);
+            }
+        }
+
+        // 改绑期间吞掉键盘事件，避免触发其他程序的快捷键
+        if (g_isCapturing && (isDown || isUp))
+        {
+            return 1;
         }
     }
-    return CallNextHookEx(hHook, nCode, wParam, lParam);
-};
-LRESULT CALLBACK EditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
-{
-    switch (message)
-    {
-    case WM_KEYDOWN:
-        wchar_t keyText[2];
-        keyText[0] = (wchar_t)wParam;
-        keyText[1] = '\0';
-        SetWindowText(hwndEdit, keyText);
-        break;
-    }
-    return CallWindowProc(EditProc, hWnd, message, wParam, lParam);
-}
+    return CallNextHookEx(hKeyboardCaptureHook, nCode, wParam, lParam);
+} // 改绑：捕获键盘主键、修饰键组合与单个修饰键
 //
 //  函数: MyRegisterClass()
 //
@@ -372,8 +548,8 @@ ATOM MyRegisterClass(HINSTANCE hInstance)
     wcex.hInstance = hInstance;
     wcex.hIcon = LoadIcon(hInstance, MAKEINTRESOURCE(IDI_ICON1));
     wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wcex.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wcex.lpszMenuName = MAKEINTRESOURCEW(IDC_PUSHTOTALK);
+    wcex.hbrBackground = nullptr;
+    wcex.lpszMenuName = nullptr;
     wcex.lpszClassName = szWindowClass;
     wcex.hIconSm = LoadIcon(wcex.hInstance, MAKEINTRESOURCE(IDI_ICON1));
 
@@ -393,8 +569,8 @@ ATOM MyRegisterMonitorClass(HINSTANCE hInstance)
     wcex.hInstance = hInstance;
     wcex.hIcon = LoadIcon(hInstance, MAKEINTRESOURCE(IDI_ICON1));
     wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wcex.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wcex.lpszMenuName = MAKEINTRESOURCEW(IDC_PUSHTOTALK);
+    wcex.hbrBackground = nullptr;
+    wcex.lpszMenuName = nullptr;
     wcex.lpszClassName = monitorWindowClass;
     wcex.hIconSm = LoadIcon(wcex.hInstance, MAKEINTRESOURCE(IDI_ICON1));
 
@@ -414,17 +590,20 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
 {
     hInst = hInstance; // 将实例句柄存储在全局变量中
 
-    hWnd = CreateWindowW(szWindowClass, szTitle, WS_OVERLAPPEDWINDOW,
+    hWnd = CreateWindowW(szWindowClass, szTitle,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         windowX, windowY, windowWidth, windowHeight, nullptr, nullptr, hInstance, nullptr);
+    if (!hWnd)
+    {
+        return FALSE;
+    }
+
     // 在窗口创建时创建改绑按钮
     hwndChangeButton = CreateWindow(
         L"BUTTON",                                             // 预定义的按钮类名
         L"改绑",                                               // 按钮的文本
         WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON, // 按钮的样式
-        10,                                                    // 按钮的初始x坐标
-        30,                                                    // 按钮的初始y坐标
-        100,                                                   // 按钮的宽度
-        30,                                                    // 按钮的高度
+        24, 166, 112, 38,
         hWnd,                                                  // 父窗口的句柄
         (HMENU)ID_BUTTON_CHANGEKEY,                            // 按钮的标识符
         (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_HINSTANCE),     // 应用程序实例的句柄
@@ -434,8 +613,8 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
     hwndEdit = CreateWindow(
         L"EDIT",
         L"",
-        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
-        10, 70, 100, 25,
+        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL | ES_READONLY,
+        24, 216, 246, 34,
         hWnd,
         (HMENU)ID_EDIT_KEY,
         (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_HINSTANCE),
@@ -445,16 +624,16 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
         L"BUTTON",
         L"确认",
         WS_TABSTOP | WS_CHILD | BS_DEFPUSHBUTTON,
-        120, 70, 100, 30,
+        286, 216, 114, 36,
         hWnd,
         (HMENU)ID_BUTTON_CONFIRM,
         (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_HINSTANCE),
         NULL);
     hwndSwiftButton = CreateWindow(
         L"BUTTON",
-        L"切换",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON,
-        130, 30, 100, 30,
+        g_toggleMode ? L"模式: 切换" : L"模式: 按住",
+        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+        148, 166, 148, 38,
         hWnd,
         (HMENU)ID_BUTTON_SWIFT,
         (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_HINSTANCE),
@@ -462,29 +641,32 @@ BOOL InitInstance(HINSTANCE hInstance, int nCmdShow)
     hwndMonitorButton = CreateWindow(
         L"BUTTON",
         L"监控",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON,
-        250, 30, 100, 30,
+        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+        308, 166, 92, 38,
         hWnd,
         (HMENU)ID_BUTTON_MONITOR,
         (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_HINSTANCE),
         NULL);
-    MonitorWindow = CreateWindow(
+    ApplyFont(hwndChangeButton, g_fontButton);
+    ApplyFont(hwndConfirmButton, g_fontButton);
+    ApplyFont(hwndSwiftButton, g_fontButton);
+    ApplyFont(hwndMonitorButton, g_fontButton);
+    ApplyFont(hwndEdit, g_fontBody);
+
+    // 紧凑的置顶麦克风监控条（无边框，始终置顶）
+    MonitorWindow = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         monitorWindowClass,
-        L"",
-        WS_OVERLAPPEDWINDOW, // 无标题栏、无操作项
-        screenWidth - 680, 50, 650, 450,
+        L"麦克风监控",
+        WS_POPUP,
+        screenWidth - 272, 60, 240, 60,
         nullptr,
         nullptr,
         hInst,
         nullptr);
-    if (!hWnd)
-    {
-        return FALSE;
-    }
 
     ShowWindow(hWnd, nCmdShow);
     UpdateWindow(hWnd);
-    UpdateWindow(MonitorWindow);
     return TRUE;
 }
 
@@ -503,6 +685,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     switch (message)
     {
     case WM_CREATE:
+        SetRoundedWindowCorners(hWnd);
         ZeroMemory(&nid, sizeof(NOTIFYICONDATA));
         nid.cbSize = sizeof(NOTIFYICONDATA);
         nid.hWnd = hWnd;
@@ -520,67 +703,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
         switch (wmId)
         {
         case ID_BUTTON_CHANGEKEY:
-            ShowWindow(hwndEdit, SW_SHOW);
-            ShowWindow(hwndConfirmButton, SW_SHOW);
+            BeginRebind();
             break;
         case ID_BUTTON_CONFIRM:
-            GetWindowText(hwndEdit, key, 99);
-            MessageBox(hWnd, key, L"按键", MB_OK);
-            ShowWindow(hwndEdit, SW_HIDE);
-            ShowWindow(hwndConfirmButton, SW_HIDE);
-            OutputDebugPrintf("key: %s\n", key);
-            UnhookWindowsHookEx(hHook);
-            if (lstrcmpW(key, L"XBUTTON1") == 0)
-            {
-                hHook = SetWindowsHookEx(WH_MOUSE_LL, MouseProc, hInst, 0);
-            }
-            else if (lstrcmpW(key, L"XBUTTON2") == 0)
-            {
-                hHook = SetWindowsHookEx(WH_MOUSE_LL, MouseProc, hInst, 0);
-            }
-            else
-            {
-                hHook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardProc, hInst, 0);
-            }
-            break;
-        case ID_EDIT_KEY:
-            switch (HIWORD(wParam))
-            {
-            case EN_SETFOCUS:
-                OutputDebugPrintf("EN_SETFOCUS\n");
-                hKeyboardEditHook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardEditProc, hInst, 0);
-                hMouseEdithook = SetWindowsHookEx(WH_MOUSE_LL, MouseEditProc, hInst, 0);
-                break;
-            case EN_KILLFOCUS:
-                UnhookWindowsHookEx(hKeyboardEditHook);
-                UnhookWindowsHookEx(hMouseEdithook);
-                OutputDebugPrintf("EN_KILLFOCUS\n");
-                break;
-            }
+            ConfirmRebind();
             break;
         case ID_BUTTON_SWIFT:
-            if (Mode == false)
+            if (!g_isCapturing)
             {
-                UnhookWindowsHookEx(hHook);
-                if (key == L"XBUTTON1" || key == L"XBUTTON2")
+                g_toggleMode = !g_toggleMode;
+                UpdateModeButtonText();
+                InstallMainHook(g_toggleMode);
+                if (!SaveToggleMode(GetBindingConfigPath(), g_toggleMode))
                 {
-                    hHook = SetWindowsHookEx(WH_MOUSE_LL, MouseSwiftProc, hInst, 0);
-                }
-                else
-                {
-                    hHook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardSwiftProc, hInst, 0);
-                }
-            }
-            else
-            {
-                UnhookWindowsHookEx(hHook);
-                if (key == L"XBUTTON1" || key == L"XBUTTON2")
-                {
-                    hHook = SetWindowsHookEx(WH_MOUSE_LL, MouseProc, hInst, 0);
-                }
-                else
-                {
-                    hHook = SetWindowsHookEx(WH_KEYBOARD_LL, KeyboardProc, hInst, 0);
+                    OutputDebugPrintf("SaveToggleMode failed\n");
                 }
             }
             break;
@@ -616,14 +752,66 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
             break;
         }
         break;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hWnd, &ps);
-        // TODO: 在此处添加使用 hdc 的任何绘图代码...
+
+        RECT client = {};
+        GetClientRect(hWnd, &client);
+        HBRUSH background = CreateSolidBrush(RGB(247, 249, 252));
+        FillRect(hdc, &client, background);
+        DeleteObject(background);
+
+        SetBkMode(hdc, TRANSPARENT);
+
+        HGDIOBJ oldFont = SelectObject(hdc,
+            g_fontTitle != nullptr ? g_fontTitle : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(hdc, RGB(15, 23, 42));
+        RECT titleRect = { 24, 16, client.right - 24, 52 };
+        DrawTextW(hdc, L"PushToTalk", -1, &titleRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc,
+            g_fontSubtitle != nullptr ? g_fontSubtitle : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(hdc, RGB(100, 116, 139));
+        RECT subtitleRect = { 24, 52, client.right - 24, 74 };
+        DrawTextW(hdc, L"按住说话 · 松开关闭", -1, &subtitleRect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // 当前绑定卡片
+        RECT card = { 24, 86, client.right - 24, 148 };
+        HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(226, 232, 240));
+        HBRUSH cardBrush = CreateSolidBrush(RGB(255, 255, 255));
+        HGDIOBJ oldPen = SelectObject(hdc, borderPen);
+        HGDIOBJ oldBrush = SelectObject(hdc, cardBrush);
+        RoundRect(hdc, card.left, card.top, card.right, card.bottom, 22, 22);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(borderPen);
+        DeleteObject(cardBrush);
+
+        SelectObject(hdc,
+            g_fontSmall != nullptr ? g_fontSmall : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(hdc, g_isCapturing ? RGB(37, 99, 235) : RGB(100, 116, 139));
+        RECT captionRect = { 40, 94, card.right - 16, 114 };
+        DrawTextW(hdc,
+            g_isCapturing ? L"新的发言键（按下目标键或鼠标按键）" : L"当前发言键",
+            -1, &captionRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(hdc,
+            g_fontBinding != nullptr ? g_fontBinding : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(hdc, RGB(15, 23, 42));
+        RECT bindingRect = { 40, 114, card.right - 16, 142 };
+        const wchar_t* bindingText = g_bindingText.empty() ? L"—" : g_bindingText.c_str();
+        DrawTextW(hdc, bindingText, -1, &bindingRect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(hdc, oldFont);
         EndPaint(hWnd, &ps);
     }
-    break;
+    return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         Shell_NotifyIcon(NIM_DELETE, &nid);
@@ -633,38 +821,261 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
     }
     return 0;
 }
+static const UINT_PTR kMonitorTimerId = 1;
+
+static RECT GetMonitorCloseRect(HWND hWnd)
+{
+    RECT client = {};
+    GetClientRect(hWnd, &client);
+    RECT close = { client.right - 30, 6, client.right - 8, 26 };
+    return close;
+}
+
+static void UpdateMonitorShape(HWND hWnd)
+{
+    RECT client = {};
+    GetClientRect(hWnd, &client);
+    if (client.right <= 0 || client.bottom <= 0)
+    {
+        return;
+    }
+
+    HRGN region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, 18, 18);
+    if (region != nullptr && SetWindowRgn(hWnd, region, TRUE) == 0)
+    {
+        DeleteObject(region);
+    }
+}
+
 LRESULT CALLBACK MonitorProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    static HBITMAP hBitmap;
-    static int cxClient, cyClient, cxSource, cySource;
-    BITMAP bitmap;
-    HDC hdc, hdcMem;
-    HINSTANCE hInstance;
-    PAINTSTRUCT ps;
+    static HICON iconOn = nullptr;
+    static HICON iconOff = nullptr;
+    static float displayedPeak = 0.0f;
+
     switch (message)
     {
-    case (WM_CREATE):
-        hInstance = ((LPCREATESTRUCT)lParam)->hInstance;
-        hBitmap = (HBITMAP)LoadImageW(hInstance, L"sample_640×426.bmp", IMAGE_BITMAP, 640, 426, LR_LOADFROMFILE);
-        GetObject(hBitmap, sizeof(BITMAP), &bitmap);
-        cxSource = bitmap.bmWidth;
-        cySource = bitmap.bmHeight;
+    case WM_CREATE:
+    {
+        const HINSTANCE instance = reinterpret_cast<LPCREATESTRUCT>(lParam)->hInstance;
+        iconOn = LoadIconW(instance, MAKEINTRESOURCEW(IDI_MICON));
+        iconOff = LoadIconW(instance, MAKEINTRESOURCEW(IDI_MICOFF));
+        UpdateMonitorShape(hWnd);
         break;
-    case (WM_PAINT):
-        hdc = BeginPaint(hWnd, &ps);
-        hdcMem = CreateCompatibleDC(hdc);
-        SelectObject(hdcMem, hBitmap);
-        BitBlt(hdc, 10, 10, cxSource, cySource, hdcMem, 0, 0, SRCCOPY);
-        DeleteDC(hdcMem);
+    }
+    case WM_SIZE:
+        UpdateMonitorShape(hWnd);
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SHOWWINDOW:
+        if (wParam != FALSE)
+        {
+            displayedPeak = 0.0f;
+            SetTimer(hWnd, kMonitorTimerId, 50, nullptr);
+            InvalidateRect(hWnd, nullptr, TRUE);
+        }
+        else
+        {
+            KillTimer(hWnd, kMonitorTimerId);
+        }
+        break;
+    case WM_TIMER:
+        if (wParam == kMonitorTimerId)
+        {
+            float peak = 0.0f;
+            if (!AudioManager::Instance().GetPeak(peak))
+            {
+                peak = 0.0f;
+            }
+            if (peak < 0.0f)
+            {
+                peak = 0.0f;
+            }
+            else if (peak > 1.0f)
+            {
+                peak = 1.0f;
+            }
+            displayedPeak = peak > displayedPeak * 0.85f ? peak : displayedPeak * 0.85f;
+            if (displayedPeak < 0.001f)
+            {
+                displayedPeak = 0.0f;
+            }
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        break;
+    case WM_NCHITTEST:
+    {
+        POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        ScreenToClient(hWnd, &point);
+        const RECT close = GetMonitorCloseRect(hWnd);
+        if (PtInRect(&close, point))
+        {
+            return HTCLIENT;
+        }
+        return HTCAPTION; // 其余区域按住即可拖动浮动条
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT)
+        {
+            POINT point = {};
+            GetCursorPos(&point);
+            ScreenToClient(hWnd, &point);
+            const RECT close = GetMonitorCloseRect(hWnd);
+            if (PtInRect(&close, point))
+            {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONUP:
+    {
+        POINT point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        const RECT close = GetMonitorCloseRect(hWnd);
+        if (PtInRect(&close, point))
+        {
+            ShowWindow(hWnd, SW_HIDE);
+            is_Monitor_Showed = false;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        ShowWindow(hWnd, SW_HIDE);
+        is_Monitor_Showed = false;
+        return 0;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hWnd, &ps);
+
+        RECT client = {};
+        GetClientRect(hWnd, &client);
+        const int width = client.right - client.left;
+        const int height = client.bottom - client.top;
+        if (width <= 0 || height <= 0)
+        {
+            EndPaint(hWnd, &ps);
+            return 0;
+        }
+
+        HDC buffer = CreateCompatibleDC(hdc);
+        HBITMAP bufferBitmap = CreateCompatibleBitmap(hdc, width, height);
+        HGDIOBJ oldBufferBitmap = SelectObject(buffer, bufferBitmap);
+        HBRUSH background = CreateSolidBrush(RGB(28, 32, 38));
+        FillRect(buffer, &client, background);
+        DeleteObject(background);
+        SetBkMode(buffer, TRANSPARENT);
+
+        bool muted = false;
+        if (!AudioManager::Instance().GetMuted(muted))
+        {
+            muted = g_isMuted;
+        }
+
+        // 图标底衬，保证深色的静音图标在深色背景上也清晰可见
+        HBRUSH iconBack = CreateSolidBrush(RGB(244, 246, 250));
+        HGDIOBJ oldIconBrush = SelectObject(buffer, iconBack);
+        HGDIOBJ oldIconPen = SelectObject(buffer, GetStockObject(NULL_PEN));
+        Ellipse(buffer, 8, 14, 40, 46);
+        SelectObject(buffer, oldIconBrush);
+        SelectObject(buffer, oldIconPen);
+        DeleteObject(iconBack);
+
+        DrawIconEx(buffer, 12, 18, muted ? iconOff : iconOn, 24, 24, 0, nullptr, DI_NORMAL);
+
+        HGDIOBJ oldFont = SelectObject(buffer,
+            g_fontButton != nullptr ? g_fontButton : GetStockObject(DEFAULT_GUI_FONT));
+        SetTextColor(buffer, muted ? RGB(156, 163, 175) : RGB(74, 222, 128));
+        RECT statusRect = { 44, 6, width - 34, 30 };
+        DrawTextW(buffer, muted ? L"已静音" : L"未静音", -1, &statusRect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(buffer, oldFont);
+
+        // 分段电平条
+        const int barCount = 14;
+        const int gap = 3;
+        const int barLeft = 44;
+        const int barRight = width - 14;
+        const int barTop = 36;
+        const int barBottom = 48;
+        const int available = barRight - barLeft;
+        const int barWidth = available > 0
+            ? (available - gap * (barCount - 1)) / barCount : 0;
+        if (barWidth > 0)
+        {
+            int litBars = 0;
+            if (!muted && displayedPeak > 0.0f)
+            {
+                litBars = static_cast<int>(displayedPeak * barCount + 0.999f);
+                if (litBars > barCount)
+                {
+                    litBars = barCount;
+                }
+            }
+            HBRUSH green = CreateSolidBrush(RGB(74, 222, 128));
+            HBRUSH yellow = CreateSolidBrush(RGB(250, 204, 21));
+            HBRUSH red = CreateSolidBrush(RGB(248, 113, 113));
+            HBRUSH unlit = CreateSolidBrush(RGB(60, 66, 78));
+            for (int i = 0; i < barCount; ++i)
+            {
+                RECT bar = {
+                    barLeft + i * (barWidth + gap), barTop,
+                    barLeft + i * (barWidth + gap) + barWidth, barBottom,
+                };
+                HBRUSH brush = unlit;
+                if (i < litBars)
+                {
+                    if (i >= 12)
+                    {
+                        brush = red;
+                    }
+                    else if (i >= 8)
+                    {
+                        brush = yellow;
+                    }
+                    else
+                    {
+                        brush = green;
+                    }
+                }
+                FillRect(buffer, &bar, brush);
+            }
+            DeleteObject(green);
+            DeleteObject(yellow);
+            DeleteObject(red);
+            DeleteObject(unlit);
+        }
+
+        // 关闭按钮（右上角 ×）
+        const RECT close = GetMonitorCloseRect(hWnd);
+        HPEN closePen = CreatePen(PS_SOLID, 2, RGB(148, 156, 170));
+        HGDIOBJ oldPen = SelectObject(buffer, closePen);
+        const int cx = (close.left + close.right) / 2;
+        const int cy = (close.top + close.bottom) / 2;
+        MoveToEx(buffer, cx - 4, cy - 4, nullptr);
+        LineTo(buffer, cx + 4, cy + 4);
+        MoveToEx(buffer, cx + 4, cy - 4, nullptr);
+        LineTo(buffer, cx - 4, cy + 4);
+        SelectObject(buffer, oldPen);
+        DeleteObject(closePen);
+
+        BitBlt(hdc, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, oldBufferBitmap);
+        DeleteObject(bufferBitmap);
+        DeleteDC(buffer);
         EndPaint(hWnd, &ps);
-        break;
-    case (WM_DESTROY):
-        DeleteObject(hBitmap);
-        PostQuitMessage(0);
+        return 0;
+    }
+    case WM_DESTROY:
+        KillTimer(hWnd, kMonitorTimerId);
+        iconOn = nullptr;
+        iconOff = nullptr;
         return 0;
     default:
-        return DefWindowProc(hWnd, message, wParam, lParam);
+        return DefWindowProcW(hWnd, message, wParam, lParam);
     }
+    return 0;
 }
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
@@ -681,17 +1092,50 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     LoadStringW(hInstance, IDS_APP_TITLE, szTitle, MAX_LOADSTRING);
     LoadStringW(hInstance, IDC_PUSHTOTALK, szWindowClass, MAX_LOADSTRING);
     LoadStringW(hInstance, IDC_Monitor, monitorWindowClass, MAX_LOADSTRING);
+
+    INITCOMMONCONTROLSEX commonControls = {};
+    commonControls.dwSize = sizeof(commonControls);
+    commonControls.dwICC = ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&commonControls);
+    CreateAppFonts();
+
     MyRegisterClass(hInstance);        // 主窗口类注册
     MyRegisterMonitorClass(hInstance); // 监控窗口类注册
+
+    // 读取上次保存的绑定与模式；文件不存在或内容无效时保持默认值
+    LoadBinding(GetBindingConfigPath(), g_binding);
+    g_pendingBinding = g_binding;
+    g_bindingText = DescribeBinding(g_binding);
+    LoadToggleMode(GetBindingConfigPath(), g_toggleMode);
+
+    if (AudioManager::Instance().Initialize())
+    {
+        bool muted = false;
+        if (AudioManager::Instance().GetMuted(muted))
+        {
+            // 记住启动前的状态，然后先静音，退出时恢复
+            g_initialMuteState = muted;
+            g_hasInitialMuteState = true;
+            g_isMuted = muted;
+            SetMicrophoneMute(true);
+        }
+    }
+
     // 执行应用程序初始化:
     if (!InitInstance(hInstance, nCmdShow))
     {
+        if (g_hasInitialMuteState)
+        {
+            SetMicrophoneMute(g_initialMuteState);
+        }
+        AudioManager::Instance().Shutdown();
+        DestroyAppFonts();
         return FALSE;
     };
+    UpdateModeButtonText();
 
     HACCEL hAccelTable = LoadAccelerators(hInstance, MAKEINTRESOURCE(IDC_PUSHTOTALK));
-    hHook = SetWindowsHookEx(WH_MOUSE_LL, MouseProc, hInstance, 0);
-    OutputDebugPrintf("SetWindowsHookExMouseProc\n");
+    InstallMainHook(g_toggleMode);
     MSG msg;
 
     // 主消息循环:
@@ -703,8 +1147,27 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
             DispatchMessage(&msg);
         }
     }
-    SetMicrophoneMute(false);
-    UnhookWindowsHookEx(hHook);
+    if (g_hasInitialMuteState)
+    {
+        SetMicrophoneMute(g_initialMuteState);
+    }
+    else
+    {
+        SetMicrophoneMute(false);
+    }
+    UninstallMainHook();
+    if (hKeyboardCaptureHook != NULL)
+    {
+        UnhookWindowsHookEx(hKeyboardCaptureHook);
+        hKeyboardCaptureHook = NULL;
+    }
+    if (hMouseCaptureHook != NULL)
+    {
+        UnhookWindowsHookEx(hMouseCaptureHook);
+        hMouseCaptureHook = NULL;
+    }
+    DestroyAppFonts();
+    AudioManager::Instance().Shutdown();
     OutputDebugPrintf("UnhookWindowsExhHook\n");
     return (int)msg.wParam;
 }
