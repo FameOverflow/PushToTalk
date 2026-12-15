@@ -16,6 +16,8 @@
 #define IDB_BITMAP1                     136
 #define IDB_BITMAP2                     140
 #define IDB_BITMAP3                     141
+#define IDI_MICON                       142
+#define IDI_MICOFF                      143
 #define IDC_STATIC                      -1
 
 // Next default values for new objects

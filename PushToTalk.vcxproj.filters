@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="源文件">
@@ -27,8 +27,26 @@
     <ClInclude Include="PushToTalk.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="KeyBinding.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="BindingStorage.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="AudioManager.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="KeyBinding.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="BindingStorage.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="AudioManager.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="PushToTalk.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -40,6 +58,12 @@
   </ItemGroup>
   <ItemGroup>
     <Image Include="mic.ico">
+      <Filter>资源文件</Filter>
+    </Image>
+    <Image Include="micOn.ico">
+      <Filter>资源文件</Filter>
+    </Image>
+    <Image Include="micOff.ico">
       <Filter>资源文件</Filter>
     </Image>
     <Image Include="micOff.bmp">
